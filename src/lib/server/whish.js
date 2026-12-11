@@ -100,6 +100,46 @@ export async function checkCredentials() {
 }
 
 /**
+ * Describes the *shape* of each saved setting — never its content — so whoever
+ * manages the hosting can see which one to fix without anyone reading a secret.
+ */
+export function describeSettings() {
+	const channel = env.WHISH_CHANNEL ?? '';
+	const secret = env.WHISH_SECRET ?? '';
+	const site = env.WHISH_WEBSITE_URL ?? '';
+	const base = env.WHISH_API_BASE ?? '';
+	// Spaces, quotes, and hidden or non-English characters picked up when copying.
+	const stray = /[\s"'`]|[^\x21-\x7e]/;
+
+	return {
+		WHISH_CHANNEL: !channel
+			? 'missing'
+			: /^\d+$/.test(channel)
+				? 'looks fine'
+				: 'not a plain number: it must hold only the digits of the Channel',
+		WHISH_SECRET: !secret
+			? 'missing'
+			: stray.test(secret)
+				? 'contains a space, a quote or a hidden character'
+				: /^[0-9a-f]{32}$/i.test(secret)
+					? 'looks fine'
+					: 'not the usual shape of a Whish Secret (32 letters and digits)',
+		WHISH_WEBSITE_URL: !site
+			? 'missing'
+			: site.toLowerCase() === LIVE_HOST
+				? 'looks fine'
+				: `different from ${LIVE_HOST}: it must be exactly what Whish issued`,
+		WHISH_API_BASE: !base
+			? 'not set, so the test address is used'
+			: !isWhishUrl(base)
+				? 'not a Whish address'
+				: whishIsSandbox()
+					? 'test address'
+					: 'live address'
+	};
+}
+
+/**
  * Ask Whish for a payment page. Returns { ok: true, collectUrl } or { ok: false, code }.
  * `amount` is in US dollars. A successful answer means the page exists — not
  * that it was paid.
