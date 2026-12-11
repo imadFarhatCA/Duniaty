@@ -65,7 +65,7 @@ async function call(method, path, body) {
 		});
 	} catch {
 		// Timeout or network trouble: the outcome is unknown, not failed.
-		return { status: false, code: '500' };
+		return { status: false, code: '500', noAnswer: true };
 	}
 	try {
 		return await res.json();
@@ -73,6 +73,30 @@ async function call(method, path, body) {
 		// Whish answers in JSON; anything else (e.g. an HTML 403 page) is a refusal.
 		return { status: false, code: `http_${res.status}` };
 	}
+}
+
+/**
+ * Asks Whish a harmless question (the account balance) to learn whether the
+ * saved credentials are accepted. The balance itself is never returned.
+ * Returns { ok: true } or { ok: false, code } where code is:
+ *   not_configured  a setting is missing
+ *   no_answer       the request could not be completed (wrong address in
+ *                   WHISH_API_BASE, or a stray space/line break in a value)
+ *   anything else   Whish's own error code, e.g. auth.session_not_exist when
+ *                   the Channel or Secret is wrong
+ */
+let lastCheck = { at: 0, result: null };
+export async function checkCredentials() {
+	if (!configured()) return { ok: false, code: 'not_configured' };
+	// Reuse a recent answer so this cannot be used to flood Whish with requests.
+	if (lastCheck.result && Date.now() - lastCheck.at < 30000) return lastCheck.result;
+	const out = await call('GET', '/payment/account/balance?currency=USD');
+	const result =
+		out.status === true
+			? { ok: true }
+			: { ok: false, code: out.noAnswer ? 'no_answer' : String(out.code ?? 'unknown') };
+	lastCheck = { at: Date.now(), result };
+	return result;
 }
 
 /**
@@ -90,7 +114,7 @@ export async function createPayment({ externalId, amount, invoice, urls }) {
 	}
 	const collectUrl = out.status === true ? out.data?.collectUrl : null;
 	if (collectUrl && isWhishUrl(collectUrl)) return { ok: true, collectUrl };
-	return { ok: false, code: String(out.code ?? 'no_link') };
+	return { ok: false, code: out.noAnswer ? 'no_answer' : String(out.code ?? 'no_link') };
 }
 
 function isWhishUrl(value) {

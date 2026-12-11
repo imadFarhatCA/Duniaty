@@ -55,7 +55,9 @@ export async function POST({ request, url }) {
 
 	if (!result.ok) {
 		console.error(`[whish] could not create a payment for ${orderNo}: ${result.code}`);
-		return json({ ok: false, reason: 'gateway' }, { status: 502 });
+		// `code` is Whish's own error code (never a credential); it tells whoever
+		// manages the hosting what to fix.
+		return json({ ok: false, reason: 'gateway', code: result.code }, { status: 502 });
 	}
 
 	return json({ ok: true, collectUrl: result.collectUrl, externalId, token, statusUrl });
