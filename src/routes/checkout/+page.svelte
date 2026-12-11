@@ -1,6 +1,11 @@
 <script>
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { cart } from '$lib/stores/cart.svelte.js';
 	import { DELIVERY_FEE, WHISH_NUMBER, ORDER_EMAIL, WHATSAPP_NUMBER, WHISH_PAYMENT_LINK, CALLMEBOT_APIKEY } from '$lib/data/constants.js';
+
+	// data.whishPay: online Whish payment is set up (otherwise Whish is a manual transfer)
+	let { data } = $props();
 
 	let form = $state({
 		name: '',
@@ -17,6 +22,14 @@
 	let errorMsg = $state('');
 	let placedOrder = $state(null); // set after a successful order
 	let copied = $state(''); // which value was just copied
+	// Set when the customer comes back from Whish's payment page:
+	// { phase: 'checking' | 'unpaid' | 'error', orderNo, amount, status, restorable }
+	let payResult = $state(null);
+
+	const PENDING_KEY = 'duniaty-pending-order';
+	const SIGNATURE =
+		`Duniaty by Dunia — Artisanal Lebanese Delicacies\n` +
+		`duniatylb.com | WhatsApp +961 76 851 555 | Instagram @duniaty.lb`;
 
 	async function copy(value, which) {
 		let ok = false;
@@ -48,7 +61,7 @@
 		if (!CALLMEBOT_APIKEY) return;
 		try {
 			const text = `Duniaty: new order ${orderNo} — $${totalAmount.toFixed(2)} from ${name} (${phone}). Details in your email.`;
-			fetch(`https://api.callmebot.com/whatsapp.php?phone=+${WHATSAPP_NUMBER}&apikey=${CALLMEBOT_APIKEY}&text=${encodeURIComponent(text)}`, { mode: 'no-cors' });
+			fetch(`https://api.callmebot.com/whatsapp.php?phone=+${WHATSAPP_NUMBER}&apikey=${CALLMEBOT_APIKEY}&text=${encodeURIComponent(text)}`, { mode: 'no-cors', keepalive: true });
 		} catch {}
 	}
 
@@ -73,11 +86,150 @@
 
 	let subtotal = $derived(cart.total);
 	let total = $derived(subtotal + (cart.items.length > 0 ? DELIVERY_FEE : 0));
+	// The customer picked Whish and the online gateway is set up
+	let payingOnline = $derived(payment === 'whish' && data.whishPay);
 
-	function orderLines() {
-		return cart.items
+	function linesOf(items) {
+		return items
 			.map(i => `${i.qty} x ${i.name} (${i.size}) — $${(i.price * i.qty).toFixed(2)}`)
 			.join('\n');
+	}
+
+	// Sends one email to the shop through FormSubmit (which also emails the customer).
+	async function sendEmail(payload) {
+		const res = await fetch(`https://formsubmit.co/ajax/${ORDER_EMAIL}`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+			body: JSON.stringify(payload)
+		});
+		const out = await res.json();
+		if (!res.ok || out.success === 'false' || out.success === false) {
+			throw new Error(out.message || 'Could not send the order.');
+		}
+	}
+
+	// `order` is { number, subtotal, total, items, form }.
+	// `method` is 'whishpay' (online), 'whish' (manual transfer) or 'cod'.
+	function orderEmail(order, method, statusUrl) {
+		const amount = `$${order.total.toFixed(2)}`;
+		const label = { whishpay: 'Whish Pay — AWAITING PAYMENT', whish: 'Whish', cod: 'Cash on Delivery' }[method];
+		const payInstructions = {
+			whishpay: `You chose to pay ${amount} online with Whish Pay. As soon as your payment is confirmed you will receive a second email and your order ships. If the payment did not go through, you can place the order again on duniatylb.com or contact us on WhatsApp.`,
+			whish: `Please open the Whish Money app, choose Send Money, enter ${WHISH_NUMBER}, and send ${amount} with "${order.number}" in the note. Your order ships as soon as the transfer arrives.`,
+			cod: `Cash on Delivery — please prepare ${amount} in cash for when your order arrives.`
+		}[method];
+		const methodLine = {
+			whishpay: 'Whish Pay (online) — AWAITING PAYMENT. A second email arrives when it is paid.',
+			whish: `Whish Money transfer to ${WHISH_NUMBER}`,
+			cod: 'Cash on Delivery'
+		}[method];
+		const f = order.form;
+		return {
+			_subject: `New Duniaty order ${order.number} — ${amount} (${label})`,
+			_template: 'box',
+			_replyto: f.email,
+			_autoresponse:
+				`Thank you for your order from Duniaty! 🌿\n\n` +
+				`ORDER ${order.number}\n` +
+				`----------------------------------------\n` +
+				`${linesOf(order.items)}\n` +
+				`----------------------------------------\n` +
+				`Subtotal: $${order.subtotal.toFixed(2)}\n` +
+				`Delivery (all over Lebanon): $${DELIVERY_FEE.toFixed(2)}\n` +
+				`TOTAL: ${amount}\n\n` +
+				`PAYMENT\n${payInstructions}\n\n` +
+				`DELIVERY\nWe will call you on ${f.phone} to confirm delivery to: ${f.city} — ${f.address}\n\n` +
+				SIGNATURE,
+			'Order number': order.number,
+			'Payment method': methodLine,
+			...(statusUrl ? { 'Check if it is paid': statusUrl } : {}),
+			'Items': linesOf(order.items),
+			'Subtotal': `$${order.subtotal.toFixed(2)}`,
+			'Delivery': `$${DELIVERY_FEE.toFixed(2)}`,
+			'Total': amount,
+			'Customer name': f.name,
+			'Customer phone': f.phone,
+			'Customer email': f.email,
+			'City / Area': f.city,
+			'Full address': f.address,
+			'Google Maps location': f.mapsLink || '— (not shared)',
+			'Notes': f.notes || '—'
+		};
+	}
+
+	// Second email, sent once Whish confirms the money arrived.
+	function paidEmail(order) {
+		const amount = `$${order.total.toFixed(2)}`;
+		const f = order.form;
+		return {
+			_subject: `PAID ✅ Duniaty order ${order.number} — ${amount} received on Whish Pay`,
+			_template: 'box',
+			_replyto: f.email,
+			_autoresponse:
+				`We received your payment — thank you! 🌿\n\n` +
+				`ORDER ${order.number}\n` +
+				`Paid: ${amount} with Whish Pay\n\n` +
+				`Your order is now being prepared. We will call you on ${f.phone} to confirm delivery to: ${f.city} — ${f.address}\n\n` +
+				SIGNATURE,
+			'Order number': order.number,
+			'Payment': `PAID — ${amount} received through Whish Pay`,
+			'Items': linesOf(order.items),
+			'Customer name': f.name,
+			'Customer phone': f.phone,
+			'Customer email': f.email
+		};
+	}
+
+	function whatsappUrl(order, paymentLine) {
+		const f = order.form;
+		const text =
+			`New order ${order.number} 🛒\n` +
+			`${linesOf(order.items)}\n` +
+			`Subtotal $${order.subtotal.toFixed(2)} + Delivery $${DELIVERY_FEE.toFixed(2)} = TOTAL $${order.total.toFixed(2)}\n` +
+			`Payment: ${paymentLine}\n` +
+			`Name: ${f.name}\n` +
+			`Phone: ${f.phone}\n` +
+			`Address: ${f.city} — ${f.address}` +
+			(f.mapsLink ? `\nLocation: ${f.mapsLink}` : '');
+		return `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(text)}`;
+	}
+
+	// The order waiting for its Whish payment is kept in this browser while the
+	// customer is away on Whish's page.
+	function loadPending() {
+		try {
+			return JSON.parse(localStorage.getItem(PENDING_KEY));
+		} catch {
+			return null;
+		}
+	}
+	function savePending(order) {
+		try {
+			localStorage.setItem(PENDING_KEY, JSON.stringify(order));
+		} catch {}
+	}
+
+	// Asks our server for a Whish payment page for this order.
+	async function startWhishPayment(order) {
+		const friendly = (msg) => Object.assign(new Error(msg), { friendly: msg });
+		let out = null;
+		try {
+			const res = await fetch('/api/whish/create', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					orderNo: order.number,
+					total: order.total,
+					items: order.items.map(i => ({ id: i.id, size: i.size, qty: i.qty }))
+				})
+			});
+			out = await res.json();
+		} catch {}
+		if (out?.ok) return out;
+		if (out?.reason === 'total_changed' || out?.reason === 'bad_cart') {
+			throw friendly('Some items or prices changed since you added them to your cart. Please empty your cart, add the items again, and retry.');
+		}
+		throw friendly('Whish online payment is not available right now. Please try again in a moment, choose Cash on Delivery, or order on WhatsApp +961 76 851 555.');
 	}
 
 	async function placeOrder(e) {
@@ -85,80 +237,124 @@
 		if (cart.items.length === 0) return;
 		submitting = true;
 		errorMsg = '';
+		let leaving = false;
 
-		const orderNo = 'DN-' + Date.now().toString().slice(-8);
-		const payInstructions =
-			payment === 'whish'
-				? `Please open the Whish Money app, choose Send Money, enter ${WHISH_NUMBER}, and send $${total.toFixed(2)} with "${orderNo}" in the note. Your order ships as soon as the transfer arrives.`
-				: `Cash on Delivery — please prepare $${total.toFixed(2)} in cash for when your order arrives.`;
-		const payload = {
-			_subject: `New Duniaty order ${orderNo} — $${total.toFixed(2)} (${payment === 'whish' ? 'Whish' : 'Cash on Delivery'})`,
-			_template: 'box',
-			_replyto: form.email,
-			_autoresponse:
-				`Thank you for your order from Duniaty! 🌿\n\n` +
-				`ORDER ${orderNo}\n` +
-				`----------------------------------------\n` +
-				`${orderLines()}\n` +
-				`----------------------------------------\n` +
-				`Subtotal: $${subtotal.toFixed(2)}\n` +
-				`Delivery (all over Lebanon): $${DELIVERY_FEE.toFixed(2)}\n` +
-				`TOTAL: $${total.toFixed(2)}\n\n` +
-				`PAYMENT\n${payInstructions}\n\n` +
-				`DELIVERY\nWe will call you on ${form.phone} to confirm delivery to: ${form.city} — ${form.address}\n\n` +
-				`Duniaty by Dunia — Artisanal Lebanese Delicacies\n` +
-				`duniatylb.com | WhatsApp +961 76 851 555 | Instagram @duniaty.lb`,
-			'Order number': orderNo,
-			'Payment method': payment === 'whish' ? `Whish Money transfer to ${WHISH_NUMBER}` : 'Cash on Delivery',
-			'Items': orderLines(),
-			'Subtotal': `$${subtotal.toFixed(2)}`,
-			'Delivery': `$${DELIVERY_FEE.toFixed(2)}`,
-			'Total': `$${total.toFixed(2)}`,
-			'Customer name': form.name,
-			'Customer phone': form.phone,
-			'Customer email': form.email,
-			'City / Area': form.city,
-			'Full address': form.address,
-			'Google Maps location': form.mapsLink || '— (not shared)',
-			'Notes': form.notes || '—'
+		const order = {
+			number: 'DN-' + Date.now().toString().slice(-8),
+			subtotal,
+			total,
+			items: cart.items.map(i => ({ ...i })),
+			form: { ...form }
 		};
 
 		try {
-			const res = await fetch(`https://formsubmit.co/ajax/${ORDER_EMAIL}`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-				body: JSON.stringify(payload)
-			});
-			const data = await res.json();
-			if (!res.ok || data.success === 'false' || data.success === false) {
-				throw new Error(data.message || 'Could not send the order.');
+			if (payingOnline) {
+				// 1. get the payment page  2. email the order to the shop  3. go and pay
+				const pay = await startWhishPayment(order);
+				await sendEmail(orderEmail(order, 'whishpay', pay.statusUrl));
+				savePending({ ...order, externalId: pay.externalId, token: pay.token });
+				notifyOwner(order.number, order.total, form.name, form.phone);
+				leaving = true;
+				window.location.href = pay.collectUrl;
+				return;
 			}
-			const waText =
-				`New order ${orderNo} 🛒\n` +
-				`${orderLines()}\n` +
-				`Subtotal $${subtotal.toFixed(2)} + Delivery $${DELIVERY_FEE.toFixed(2)} = TOTAL $${total.toFixed(2)}\n` +
-				`Payment: ${payment === 'whish' ? `Whish transfer to ${WHISH_NUMBER}` : 'Cash on Delivery'}\n` +
-				`Name: ${form.name}\n` +
-				`Phone: ${form.phone}\n` +
-				`Address: ${form.city} — ${form.address}` +
-				(form.mapsLink ? `\nLocation: ${form.mapsLink}` : '');
+
+			await sendEmail(orderEmail(order, payment));
 			placedOrder = {
-				number: orderNo,
-				subtotal,
-				total,
+				...order,
 				payment,
 				email: form.email,
-				items: cart.items.map(i => ({ ...i })),
-				waUrl: `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(waText)}`
+				waUrl: whatsappUrl(order, payment === 'whish' ? `Whish transfer to ${WHISH_NUMBER}` : 'Cash on Delivery')
 			};
-			notifyOwner(orderNo, total, form.name, form.phone);
+			notifyOwner(order.number, order.total, form.name, form.phone);
 			cart.clear();
 			window.scrollTo(0, 0);
 		} catch (err) {
-			errorMsg = 'Something went wrong sending your order. Please try again, or order directly on WhatsApp +961 76 851 555.';
+			errorMsg = err.friendly || 'Something went wrong sending your order. Please try again, or order directly on WhatsApp +961 76 851 555.';
 		} finally {
-			submitting = false;
+			if (!leaving) submitting = false;
 		}
+	}
+
+	// ---- Coming back from Whish -------------------------------------------
+
+	onMount(() => {
+		const params = new URLSearchParams(window.location.search);
+		const id = params.get('whish');
+		const token = params.get('t');
+		if (id && token) checkPayment(id, token, params.get('r') === 'failed');
+
+		// If the customer presses Back on Whish's page, the browser may show this
+		// page exactly as they left it — make the pay button usable again.
+		const onShow = (e) => { if (e.persisted) submitting = false; };
+		window.addEventListener('pageshow', onShow);
+		return () => window.removeEventListener('pageshow', onShow);
+	});
+
+	// Asks our server (which asks Whish) whether the payment really arrived.
+	async function checkPayment(id, token, attemptFailed) {
+		payResult = { phase: 'checking' };
+		const pending = loadPending();
+		const mine = pending?.externalId === id ? pending : null;
+
+		// Right after paying, Whish can take a few seconds to record the payment.
+		const tries = attemptFailed ? 1 : 6;
+		let info = null;
+		for (let n = 0; n < tries; n++) {
+			try {
+				const res = await fetch(`/api/whish/status?id=${encodeURIComponent(id)}&t=${encodeURIComponent(token)}`, { cache: 'no-store' });
+				const out = await res.json();
+				if (out.ok) info = out;
+				if (res.status === 404 || (out.ok && out.status !== 'pending')) break;
+			} catch {}
+			if (n < tries - 1) await new Promise(r => setTimeout(r, 2500));
+		}
+
+		if (!info) {
+			payResult = { phase: 'error', id, token };
+		} else if (info.status === 'success') {
+			showPaid(info, mine);
+		} else {
+			payResult = { phase: 'unpaid', orderNo: info.orderNo, amount: info.amount, status: info.status, restorable: Boolean(mine?.form) };
+		}
+		window.scrollTo(0, 0);
+	}
+
+	function showPaid(info, mine) {
+		payResult = null;
+		if (!mine) {
+			// Opened somewhere without the order details (another browser, or the
+			// shop owner using the "check if it is paid" link from the order email).
+			placedOrder = { number: info.orderNo, total: info.amount, payment: 'whishpay', items: [] };
+			return;
+		}
+		placedOrder = {
+			...mine,
+			payment: 'whishpay',
+			email: mine.form.email,
+			waUrl: whatsappUrl(mine, 'PAID online with Whish Pay')
+		};
+		if (!mine.completed) {
+			// First time we see this order paid: empty the cart and tell the shop.
+			cart.clear();
+			savePending({ ...mine, completed: true });
+			sendEmail(paidEmail(mine))
+				.then(() => savePending({ ...mine, completed: true, paidEmailSent: true }))
+				.catch(() => {});
+		} else if (!mine.paidEmailSent) {
+			sendEmail(paidEmail(mine))
+				.then(() => savePending({ ...mine, paidEmailSent: true }))
+				.catch(() => {});
+		}
+	}
+
+	// Back to the checkout form with the customer's details filled in again.
+	function tryAgain() {
+		const pending = loadPending();
+		if (pending?.form) form = { ...form, ...pending.form };
+		payResult = null;
+		errorMsg = '';
+		goto('/checkout', { replaceState: true });
 	}
 </script>
 
@@ -172,9 +368,15 @@
 		{#if placedOrder}
 			<div class="success">
 				<svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="var(--color-success)" stroke-width="1.5"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-				<h1>Thank you! Your order is placed.</h1>
-				<p class="order-no">Order number: <strong>{placedOrder.number}</strong> — a confirmation email was sent to <strong>{placedOrder.email}</strong></p>
+				{#if placedOrder.payment === 'whishpay'}
+					<h1>Payment received — thank you!</h1>
+					<p class="order-no">Order number: <strong>{placedOrder.number}</strong>{#if placedOrder.email}{' '}— a confirmation email was sent to <strong>{placedOrder.email}</strong>{/if}</p>
+				{:else}
+					<h1>Thank you! Your order is placed.</h1>
+					<p class="order-no">Order number: <strong>{placedOrder.number}</strong> — a confirmation email was sent to <strong>{placedOrder.email}</strong></p>
+				{/if}
 
+				{#if placedOrder.items.length > 0}
 				<div class="invoice">
 					{#each placedOrder.items as item (item.key)}
 						<div class="invoice-row">
@@ -186,8 +388,14 @@
 					<div class="invoice-row muted"><span>Delivery</span><span>${DELIVERY_FEE.toFixed(2)}</span></div>
 					<div class="invoice-row grand"><span>Total</span><span>${placedOrder.total.toFixed(2)}</span></div>
 				</div>
+				{/if}
 
-				{#if placedOrder.payment === 'whish'}
+				{#if placedOrder.payment === 'whishpay'}
+					<div class="whish-box">
+						<h2>Paid with Whish ✓</h2>
+						<p><strong>${placedOrder.total.toFixed(2)}</strong> was received through Whish Pay.{#if placedOrder.items.length > 0}{' '}Your order is now being prepared.{/if}</p>
+					</div>
+				{:else if placedOrder.payment === 'whish'}
 					<div class="whish-box">
 						<h2>Complete your payment with Whish</h2>
 						{#if WHISH_PAYMENT_LINK}
@@ -222,11 +430,38 @@
 					</div>
 				{/if}
 
-				<a href={placedOrder.waUrl} target="_blank" rel="noopener" class="btn btn-gold wa-btn">
-					📲 Send your order on WhatsApp
-				</a>
-				<p class="hint">One tap — your order details reach us on WhatsApp so we can confirm immediately.</p>
+				{#if placedOrder.waUrl}
+					<a href={placedOrder.waUrl} target="_blank" rel="noopener" class="btn btn-gold wa-btn">
+						📲 Send your order on WhatsApp
+					</a>
+					<p class="hint">One tap — your order details reach us on WhatsApp so we can confirm immediately.</p>
+				{/if}
 				<a href="/products" class="btn btn-outline">Continue Shopping</a>
+			</div>
+		{:else if payResult || data.returning}
+			{@const phase = payResult?.phase ?? 'checking'}
+			<div class="success">
+				{#if phase === 'checking'}
+					<div class="spinner" aria-hidden="true"></div>
+					<h1>Checking your payment…</h1>
+					<p class="hint">Please wait a few seconds while we confirm it with Whish.</p>
+				{:else if phase === 'unpaid'}
+					<h1>{payResult.status === 'refunded' ? 'This payment was refunded' : 'Payment not completed'}</h1>
+					<p class="order-no">Order <strong>{payResult.orderNo}</strong> — ${payResult.amount.toFixed(2)}</p>
+					{#if payResult.status === 'refunded'}
+						<p class="hint">The amount was returned through Whish.</p>
+					{:else if payResult.status === 'unknown'}
+						<p class="hint">Whish has not confirmed this payment yet. Please check again in a minute. If money left your Whish account, message us on WhatsApp and we will sort it out.</p>
+					{:else}
+						<p class="hint">We have not received a payment for this order. You can try again, or choose Cash on Delivery.</p>
+					{/if}
+					<button type="button" class="btn btn-gold" onclick={tryAgain}>{payResult.restorable ? 'Try again' : 'Back to checkout'}</button>
+					<a href={`https://wa.me/${WHATSAPP_NUMBER}`} target="_blank" rel="noopener" class="btn btn-outline">Contact us on WhatsApp</a>
+				{:else}
+					<h1>We could not check your payment</h1>
+					<p class="hint">Please check your internet connection and try again. If you already paid, your payment is safe — you can also message us on WhatsApp +961 76 851 555.</p>
+					<button type="button" class="btn btn-gold" onclick={() => checkPayment(payResult.id, payResult.token, false)}>Check again</button>
+				{/if}
 			</div>
 		{:else if cart.items.length === 0}
 			<div class="success">
@@ -283,8 +518,16 @@
 						<label class="pay-option" class:selected={payment === 'whish'}>
 							<input type="radio" name="payment" value="whish" bind:group={payment} />
 							<div>
-								<strong>Whish Money</strong>
-								<span>Send the total to {WHISH_NUMBER} after placing the order</span>
+								{#if data.whishPay}
+									<strong>Whish Pay</strong>
+									<span>Pay securely online — you will be taken to Whish to complete the payment</span>
+									{#if data.whishTestMode}
+										<span class="test-mode">Test mode — no real money is charged</span>
+									{/if}
+								{:else}
+									<strong>Whish Money</strong>
+									<span>Send the total to {WHISH_NUMBER} after placing the order</span>
+								{/if}
 							</div>
 						</label>
 						<label class="pay-option" class:selected={payment === 'cod'}>
@@ -301,7 +544,13 @@
 					{/if}
 
 					<button type="submit" class="btn btn-gold place-btn" disabled={submitting}>
-						{submitting ? 'Placing order…' : `Place Order — $${total.toFixed(2)}`}
+						{#if submitting}
+							{payingOnline ? 'Connecting to Whish…' : 'Placing order…'}
+						{:else if payingOnline}
+							Pay ${total.toFixed(2)} with Whish
+						{:else}
+							Place Order — ${total.toFixed(2)}
+						{/if}
 					</button>
 				</form>
 
@@ -351,6 +600,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 14px;
+		min-width: 0; /* lets the form shrink to the screen on phones */
 	}
 	.form h2, .summary h2 {
 		font-size: 1.2rem;
@@ -399,6 +649,16 @@
 	.pay-option input { margin-top: 3px; }
 	.pay-option strong { display: block; font-size: 0.95rem; }
 	.pay-option span { font-size: 0.8rem; color: var(--color-text-light); }
+	.pay-option .test-mode { display: block; margin-top: 2px; font-weight: 600; color: var(--color-error); }
+	.spinner {
+		width: 46px;
+		height: 46px;
+		border: 4px solid var(--color-border);
+		border-top-color: var(--color-gold);
+		border-radius: 50%;
+		animation: spin 0.9s linear infinite;
+	}
+	@keyframes spin { to { transform: rotate(360deg); } }
 	.error {
 		color: var(--color-error);
 		font-size: 0.9rem;
@@ -415,7 +675,7 @@
 		display: flex;
 		gap: 8px;
 	}
-	.location-row input { flex: 1; }
+	.location-row input { flex: 1; min-width: 0; }
 	.locate-btn {
 		white-space: nowrap;
 		font-size: 0.82rem;
@@ -585,5 +845,9 @@
 		.checkout-grid { grid-template-columns: 1fr; }
 		.summary { position: static; order: -1; }
 		.page-title { font-size: 1.8rem; }
+	}
+	@media (max-width: 480px) {
+		/* stack the map-link box and its button so nothing is cut off */
+		.location-row { flex-direction: column; }
 	}
 </style>
